@@ -19,9 +19,10 @@
 
 ## What it does
 
-When you click the dock icon of an already-focused app, macOS does nothing: the click just re-activates an app that's already active. Click2Minimize swaps that no-op for the obvious behaviour: minimize the app's windows. Click again to bring them back. Like the Windows taskbar, but on macOS.
+When you click the dock icon of an already-focused app, macOS does nothing: the click just re-activates an app that's already active. Click2Minimize swaps that no-op for the obvious behaviour: minimize the app's windows. Click again to bring them back, one at a time. Like the Windows taskbar, but on macOS.
 
 - Click a **focused** app's dock icon → windows minimize.
+- Click again → the window comes back. With **several windows**, each click shows the next one and minimizes the previous; after the last, all are minimized and the cycle restarts.
 - Click an **unfocused** app's icon → default macOS behaviour (focus, raise).
 - Click **Launchpad / Trash / Downloads** → default behaviour (these have no windows to minimize).
 - App is **fullscreen** → pass-through (no minimize, you didn't mean it).
@@ -63,6 +64,7 @@ When you click the dock icon of an already-focused app, macOS does nothing: the 
 
 ## Unreleased
 
+- **New**: clicking the dock icon of an app with several windows cycles through them. Previously only one could be brought back from the icon; the others stayed minimized.
 - **Fixed**: the app could silently stop working until relaunched. The tap callback ignored `tapDisabledByTimeout` / `tapDisabledByUserInput`; it now re-enables the tap, backed by a 3-second watchdog.
 - **Fixed**: a failed AppleScript dock query (e.g. error -1728 when an item vanished mid-enumeration) emptied the rect cache, so every click was ignored. The dock is now hit-tested live through Accessibility; AppleScript and the Automation permission are gone.
 - **Improved**: menu-bar icon and a status line in the menu show whether the app is active, paused, or not working.

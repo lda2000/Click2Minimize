@@ -217,23 +217,67 @@ class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
             return Unmanaged.passUnretained(event)
         }
 
-        // Only minimize when the user clicks the dock icon of the already-active app
-        // (matching the Windows-taskbar behaviour). Otherwise let the default click through.
         // Dock hit-test comes first: it only talks to the Dock, so ordinary
         // clicks never wait on a (possibly hung) frontmost app.
         guard appDelegate.isClickToMinimizeEnabled,
               let app = AppDelegate.runningApp(atDockPoint: event.location),
-              app.isActive, !app.isHidden,
-              !appDelegate.isFrontmostAppFullscreen() else {
+              !app.isHidden else {
             return Unmanaged.passUnretained(event)
         }
 
-        let minimized = AppDelegate.minimizeAppWindows(for: app)
-        if minimized {
-            log.debug("minimized windows for: \(app.localizedName ?? "Unknown", privacy: .public)")
-            return nil
+        return appDelegate.handleDockClick(on: app) ? nil : Unmanaged.passUnretained(event)
+    }
+
+    /// Windows not yet shown in the current cycle, per app.
+    private var cycleQueue: [pid_t: [AXUIElement]] = [:]
+
+    /// Dock-icon click on a running app. One window: plain toggle. Several:
+    /// cycle 1 → 2 → … → all minimized → 1, one window at a time, so every
+    /// window is reachable from the icon (the Dock alone restores only one).
+    /// Returns true if the click was handled and must not reach the Dock.
+    func handleDockClick(on app: NSRunningApplication) -> Bool {
+        let pid = app.processIdentifier
+        let windows = AppDelegate.minimizableWindows(of: app)
+
+        // Nothing on screen: start a cycle with the first minimized window.
+        if windows.visible.isEmpty {
+            guard let first = windows.minimized.first, AppDelegate.show(first, of: app) else { return false }
+            cycleQueue[pid] = Array(windows.minimized.dropFirst())
+            return true
         }
-        return Unmanaged.passUnretained(event)
+
+        // Background app: let the Dock focus it. Fullscreen: never interrupt.
+        guard app.isActive, !isFrontmostAppFullscreen() else { return false }
+
+        // Mid-cycle: show the next window, then minimize the current one.
+        // Windows closed or restored by hand since the last click are skipped.
+        if windows.visible.count == 1 {
+            var queue = (cycleQueue[pid] ?? []).filter { queued in windows.minimized.contains { CFEqual($0, queued) } }
+            if !queue.isEmpty {
+                let next = queue.removeFirst()
+                cycleQueue[pid] = queue
+                if AppDelegate.show(next, of: app, replacing: windows.visible) { return true }
+            }
+        }
+
+        // Last window of the cycle, or several open at once: minimize everything.
+        cycleQueue[pid] = nil
+        return AppDelegate.setMinimized(true, windows.visible)
+    }
+
+    /// Restore one window, bring its app to the front, then minimize `previous`.
+    private static func show(_ window: AXUIElement, of app: NSRunningApplication, replacing previous: [AXUIElement] = []) -> Bool {
+        guard setMinimized(false, [window]) else { return false }
+        // The app answers these only once the restore animation ends (~0.4 s).
+        // Off the main thread, so the event tap callback returns immediately.
+        DispatchQueue.global(qos: .userInteractive).async {
+            AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+            let appElement = AXUIElementCreateApplication(app.processIdentifier)
+            AXUIElementSetMessagingTimeout(appElement, axTimeout)
+            AXUIElementSetAttributeValue(appElement, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+            _ = setMinimized(true, previous)
+        }
+        return true
     }
 
     /// The running app whose Dock icon is at `point`, asked live from the Dock's
@@ -256,29 +300,39 @@ class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
         return NSWorkspace.shared.runningApplications.first { $0.bundleURL?.standardizedFileURL == url }
     }
 
-    static func minimizeAppWindows(for app: NSRunningApplication) -> Bool {
+    /// The app's windows split by state. Windows that cannot be minimized
+    /// (panels, the Finder desktop) are left out.
+    static func minimizableWindows(of app: NSRunningApplication) -> (visible: [AXUIElement], minimized: [AXUIElement]) {
         let appElement = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(appElement, axTimeout)
         var windowsRef: CFTypeRef?
-        let result = AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsRef)
-        
-        guard result == .success, let windows = windowsRef as? [AXUIElement] else {
-            return false
+        guard AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsRef) == .success,
+              let windows = windowsRef as? [AXUIElement] else {
+            return ([], [])
         }
-        
-        var minimizedAny = false
+
+        var visible: [AXUIElement] = [], minimized: [AXUIElement] = []
         for window in windows {
-            var minimizedRef: CFTypeRef?
-            if AXUIElementCopyAttributeValue(window, kAXMinimizedAttribute as CFString, &minimizedRef) == .success,
-               let isMinimized = minimizedRef as? Bool, isMinimized == false {
-                
-                let setStatus = AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, true as CFTypeRef)
-                if setStatus == .success {
-                    minimizedAny = true
-                }
-            }
+            AXUIElementSetMessagingTimeout(window, axTimeout)
+            var ref: CFTypeRef?
+            var settable: DarwinBoolean = false
+            guard AXUIElementCopyAttributeValue(window, kAXMinimizedAttribute as CFString, &ref) == .success,
+                  let isMinimized = ref as? Bool,
+                  AXUIElementIsAttributeSettable(window, kAXMinimizedAttribute as CFString, &settable) == .success,
+                  settable.boolValue else { continue }
+            if isMinimized { minimized.append(window) } else { visible.append(window) }
         }
-        return minimizedAny
+        return (visible, minimized)
+    }
+
+    /// Returns true if at least one window changed state.
+    static func setMinimized(_ value: Bool, _ windows: [AXUIElement]) -> Bool {
+        var changedAny = false
+        for window in windows
+        where AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, value as CFTypeRef) == .success {
+            changedAny = true
+        }
+        return changedAny
     }
 
     /// True if the frontmost (non-Click2Minimize) app has at least one fullscreen window.
